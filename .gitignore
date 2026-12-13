@@ -7,3 +7,4 @@ sources
 .locks
 .idea
 __marimo__
+__pycache__

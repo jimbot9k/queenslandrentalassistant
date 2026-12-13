@@ -6,12 +6,14 @@ from lxml import etree
 
 HEADING_TAGS = {"heading", "head", "title"}
 NUMBER_TAGS = {"no", "num", "number", "label"}
-NUMBER_ONLY = re.compile(r"^\(?[0-9A-Za-z]{1,5}\)?\.?$")  # "(1)", "(a)", "12A", "iv."
+SKIP_TAGS = {"historynote", "coverdata"}
+INLINE_TAGS = {"b", "i", "u", "sup", "sub", "intref", "legref", "extref", "defterm", "name", "emph"}
+TEXT_TAGS = {"txt", "p", "para", "shorttitle", "sourceref", "eqn"}
+BOXED_TAGS = {"note", "example", "penalty", "editorsnote"}
+ROW_TAGS = {"row", "tr"}
 HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
-
-# ---------- format -> markdown ----------
 
 def html_to_markdown(path: Path) -> str:
     import trafilatura
@@ -41,52 +43,87 @@ def _clean(text: str) -> str:
     return " ".join(text.split())
 
 
-def _child_text(el, tags) -> str | None:
-    for c in el:
-        if _local(c) in tags:
-            return _clean("".join(c.itertext()))
-    return None
+def xml_text(el) -> str:
+    parts: list[str] = []
+
+    def rec(e):
+        if e.text:
+            parts.append(e.text)
+        for c in e:
+            if isinstance(c.tag, str) and _local(c) not in SKIP_TAGS:
+                rec(c)
+            if c.tail:
+                parts.append(c.tail)
+
+    rec(el)
+    return _clean("".join(parts))
+
+
+def _child(el, tags):
+    return next((c for c in el if _local(c) in tags), None)
+
+
+def _is_text_unit(el) -> bool:
+    local = _local(el)
+    if local in TEXT_TAGS or local in INLINE_TAGS or len(el) == 0:
+        return True
+    if local in BOXED_TAGS or _child(el, HEADING_TAGS | NUMBER_TAGS) is not None:
+        return False
+    return bool(el.text and el.text.strip()) or any(c.tail and c.tail.strip() for c in el)
+
+
+def xml_element_lines(el, depth: int = 0) -> list[str]:
+    lines: list[str] = []
+    pending: list[str] = []
+
+    def emit(text: str):
+        text = _clean(text)
+        if text:
+            lines.append(" ".join(pending + [text]))
+            pending.clear()
+
+    def walk(e, depth: int):
+        local = _local(e)
+        if local in SKIP_TAGS:
+            return
+        heading, number = _child(e, HEADING_TAGS), _child(e, NUMBER_TAGS)
+        consumed = {heading, number} - {None}
+        if heading is not None and local not in BOXED_TAGS:
+            pending.clear()
+            title = " ".join(x for x in (number is not None and xml_text(number), xml_text(heading)) if x)
+            lines.extend(["", "#" * min(depth + 1, 6) + " " + title, ""])
+            depth += 1
+        else:
+            if number is not None and xml_text(number):
+                pending.append(xml_text(number))
+            if heading is not None:
+                emit(xml_text(heading))
+
+        if local in ROW_TAGS:
+            emit(" | ".join(xml_text(c) for c in e if isinstance(c.tag, str)))
+            return
+        if e.text and e.text.strip():
+            emit(e.text)
+        for child in e:
+            if isinstance(child.tag, str) and child not in consumed:
+                if _local(child) in ROW_TAGS or not _is_text_unit(child):
+                    walk(child, depth)
+                elif _local(child) not in SKIP_TAGS:
+                    emit(xml_text(child))
+            if child.tail and child.tail.strip():
+                emit(child.tail)
+
+    walk(el, depth)
+    return lines
+
+
+def parse_xml(path: Path):
+    parser = etree.XMLParser(recover=True, load_dtd=False, resolve_entities=False, remove_comments=True)
+    return etree.parse(str(path), parser).getroot()
 
 
 def xml_to_markdown(path: Path) -> str:
-    parser = etree.XMLParser(recover=True, load_dtd=False, resolve_entities=False)
-    root = etree.parse(str(path), parser).getroot()
-    lines: list[str] = []
-    pending = []  # numbering waiting for its paragraph
-
-    def emit_para(text: str):
-        text = _clean(text)
-        if not text:
-            return
-        if NUMBER_ONLY.match(text):
-            pending.append(text)
-            return
-        lines.append(" ".join(pending + [text]))
-        pending.clear()
-
-    def walk(el, depth: int):
-        heading = _child_text(el, HEADING_TAGS)
-        skip = set()
-        if heading is not None:
-            number = _child_text(el, NUMBER_TAGS)
-            pending.clear()
-            lines.append("")
-            lines.append("#" * min(depth + 1, 6) + " " + " ".join(x for x in (number, heading) if x))
-            lines.append("")
-            skip = {c for c in el if _local(c) in HEADING_TAGS | NUMBER_TAGS}
-            depth += 1
-
-        for child in el:
-            if child in skip or not isinstance(child.tag, str):
-                continue
-            has_direct_text = bool(child.text and child.text.strip())
-            is_leaf = len(child) == 0
-            if has_direct_text or is_leaf:
-                emit_para("".join(child.itertext()))
-            else:
-                walk(child, depth)
-
-    walk(root, 0)
+    lines = xml_element_lines(parse_xml(path))
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
 
 
@@ -104,8 +141,6 @@ def to_markdown(path: Path) -> str:
     except KeyError:
         raise ValueError(f"No converter for {path.suffix}: {path}")
 
-
-# ---------- markdown -> sections ----------
 
 def markdown_sections(md: str) -> list[dict]:
     sections, stack, buf = [], [], []
@@ -137,8 +172,6 @@ def markdown_sections(md: str) -> list[dict]:
     flush()
     return sections
 
-
-# ---------- provenance ----------
 
 def load_sidecar(path: Path) -> dict:
     meta = path.with_name(path.name + ".meta.json")

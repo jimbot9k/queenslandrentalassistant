@@ -30,7 +30,7 @@ def _():
     LLM_BASE = "http://localhost:8080/v1"
     LLM_MODEL = "openai/generator"
     MAX_TOKENS = 800
-    THRESHOLD = 0.3  # placeholder: calibrate with the eval cell
+    THRESHOLD = 0.88
     QUERY_INSTRUCT = (
         "Instruct: Given a question about Queensland residential tenancy law, "
         "retrieve passages that answer it\nQuery: "
@@ -63,7 +63,6 @@ def _():
 
 @app.cell
 def _(MAX_TOKENS, SECTIONS, json, make_chunks, pd):
-    # 1. Chunk
     _sections = [json.loads(l) for l in SECTIONS.read_text().splitlines() if l.strip()]
     chunks = make_chunks(_sections, max_tokens=MAX_TOKENS)
     chunks_df = pd.DataFrame(chunks)
@@ -83,7 +82,6 @@ def _(chunks_df):
 
 @app.cell
 def _(BUILD, EMBED_URL, chunks, embed, hashlib, json, np):
-    # 2. Embed + save the build
     _texts = [f"{c['context_prefix']}\n{c['text']}" for c in chunks]
     _fingerprint = hashlib.sha256("\n\n".join(_texts).encode()).hexdigest()
     _manifest_path = BUILD / "manifest.json"
@@ -124,7 +122,6 @@ def _(
     emb,
     pd,
 ):
-    # 3. Retriever: hybrid + rerank + definitions + point-in-time + escalation
     retriever = Retriever(chunks, emb, EMBED_URL, RERANK_URL, QUERY_INSTRUCT, threshold=THRESHOLD)
 
     _versioned = pd.DataFrame(
@@ -168,7 +165,6 @@ def _(show):
 
 @app.cell
 def _(LLM_BASE, LLM_MODEL, QSTARS, TODAY, litellm, re, retriever):
-    # 4. Answer: sources + definitions in the prompt, escalate when retrieval is weak
     PROMPT = """You help Queensland renters understand their rights.
     Answer using ONLY the sources and definitions below. After each claim, cite the source label in square brackets, e.g. [S2] or [D1].
     If the sources don't answer the question, say you can't answer from the available information.
@@ -194,8 +190,12 @@ def _(LLM_BASE, LLM_MODEL, QSTARS, TODAY, litellm, re, retriever):
             question=question,
         )
         resp = litellm.completion(model=LLM_MODEL, api_base=LLM_BASE, api_key="none",
-                                  messages=[{"role": "user", "content": prompt}])
+                                  messages=[{"role": "user", "content": prompt}],
+                                  extra_body={"chat_template_kwargs": {"enable_thinking": False}})
         text = re.sub(r"<think>.*?</think>", "", resp.choices[0].message.content or "", flags=re.S).strip()
+        if not text or resp.choices[0].finish_reason == "length":
+            return {"answer": QSTARS, "escalated": True, "top_score": r["top_score"], "sources": {},
+                    "reason": f"generation incomplete (finish_reason={resp.choices[0].finish_reason})"}
 
         cited = set(re.findall(r"\[([SD]\d+)\]", text))
         return {
@@ -222,38 +222,48 @@ def _(answer):
 
 
 @app.cell
-def _():
-    # # 5. Mini eval
-    # EVAL = [
-    #     {"q": "How much notice does my landlord have to give before an inspection?", "expect": []},
-    #     {"q": "How long does the landlord have to lodge my bond?", "expect": []},
-    #     {"q": "What's the notice period to end a commercial lease in New South Wales?", "expect": []},
-    # ]
+def _(TODAY, retriever):
+    from lib import evals
 
-    # _rows = []
-    # for _e in EVAL:
-    #     _r = retriever.retrieve(_e["q"], TODAY)
-    #     _got = {(h.get("heading") or "").split(" ")[0] for h in _r["hits"]}
-    #     _rows.append({
-    #         "q": _e["q"],
-    #         "answerable": bool(_e["expect"]),
-    #         "hit@5": bool(set(_e["expect"]) & _got) if _e["expect"] else None,
-    #         "top_score": _r["top_score"],
-    #         "escalated": _r["escalate"],
-    #     })
-    # eval_df = pd.DataFrame(_rows)
+    defs_df = evals.run_definitions(retriever.definitions, retriever.definitions_for)
+    retrieval_df = evals.run_retrieval(retriever, TODAY)
+    calibration = evals.best_threshold(retrieval_df)
+    {
+        "definitions": f"{defs_df['pass'].sum()}/{len(defs_df)} pass",
+        "definition_failures": defs_df[~defs_df["pass"]],
+        "retrieval": evals.retrieval_summary(retrieval_df),
+        "threshold": {"current": retriever.threshold, **calibration},
+    }
+    return calibration, defs_df, evals, retrieval_df
 
-    # _answerable = eval_df[eval_df["answerable"]]
-    # {
-    #     "recall@5": round(_answerable["hit@5"].mean(), 3) if len(_answerable) else "add expected sections",
-    #     "table": eval_df,
-    # }
-    return
+
+@app.cell
+def _(evals, retrieval_df):
+    _cols = ["id", "answerable", "top_score", "rank", "version_ok", "forbid_ok", "not_in_force", "escalate", "top_hit"]
+    {
+        "cases": retrieval_df[[c for c in _cols if c in retrieval_df]].sort_values("top_score"),
+        "sweep": evals.sweep_threshold(retrieval_df, [0.05, 0.3, 0.5, 0.7, 0.8, 0.85, 0.88, 0.9, 0.95, 0.97, 0.99]),
+    }
+
+
+@app.cell
+def _(mo):
+    run_answer_evals = mo.ui.run_button(label="Run end-to-end answer evals (~5 min)")
+    run_answer_evals
+    return (run_answer_evals,)
+
+
+@app.cell
+def _(BUILD, TODAY, answer, calibration, defs_df, evals, mo, retrieval_df, run_answer_evals):
+    mo.stop(not run_answer_evals.value)
+    answers_df = evals.run_answers(answer, TODAY)
+    _report = evals.save_report(BUILD, definitions=defs_df, retrieval=retrieval_df, calibration=calibration,
+                                retrieval_summary=evals.retrieval_summary(retrieval_df), answers=answers_df)
+    {"pass": f"{answers_df['pass'].sum()}/{len(answers_df)}", "report": str(_report), "answers": answers_df}
 
 
 @app.cell
 def _(answer, mo):
-    # 6. Chat
     def rag_chat(messages, config):
         r = answer(messages[-1].content)
         if r["escalated"]:
