@@ -1,0 +1,33 @@
+x-llama: &llama
+  image: ghcr.io/ggml-org/llama.cpp:server-cuda
+  devices: ["nvidia.com/gpu=all"]
+  volumes: ["${HOME}/Projects/QueenslandRentalAssistant/models:/models:ro,Z"]
+  restart: unless-stopped
+
+services:
+  llm:
+    <<: *llama
+    ports: ["8080:8080"]
+    command: ["-m", "/models/gen/Qwen3.5-9B-UD-Q4_K_XL.gguf",
+              "--alias", "generator", "--jinja",
+              "--host", "0.0.0.0", "--port", "8080",
+              "-ngl", "99", "-c", "16384", "-np", "2",
+              "-ctk", "q8_0", "-ctv", "q8_0"]
+
+  embed:
+    <<: *llama
+    ports: ["8081:8081"]
+    command: ["-m", "/models/embed/Qwen3-Embedding-0.6B-Q8_0.gguf",
+              "--alias", "embed",
+              "--host", "0.0.0.0", "--port", "8081",
+              "-ngl", "99", "--embedding", "--pooling", "last",
+              "-c", "8192", "-np", "4", "-b", "2048", "-ub", "2048"]
+
+  rerank:
+    <<: *llama
+    ports: ["8082:8082"]
+    command: ["-m", "/models/rerank/qwen3-reranker-0.6b-q8_0.gguf",
+              "--alias", "rerank",
+              "--host", "0.0.0.0", "--port", "8082",
+              "-ngl", "99", "--reranking",
+              "-c", "8192", "-np", "4", "-b", "2048", "-ub", "2048"]

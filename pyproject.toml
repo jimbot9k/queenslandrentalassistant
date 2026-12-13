@@ -1,0 +1,21 @@
+[project]
+name = "queenslandrentalassistant"
+version = "0.1.0"
+requires-python = ">=3.15"
+
+[dependency-groups]
+notebooks = [
+    "marimo>=0.26.1",
+    "httpx>=0.29.0",
+    "beautifulsoup4>=4.15.0",
+    "sentence-transformers>=6.3.0",
+    "numpy>=2.5.5",
+    "litellm>=1.113.4",
+    "python-dotenv>=1.2.4",
+    "pandas>=3.1.2",
+    "tqdm>=4.70.1",
+    "lxml>=6.2.1",
+    "trafilatura>=2.4.0",
+    "pymupdf4llm>=2.0",
+    "rank-bm25>=0.2.2",
+]
