@@ -1,0 +1,9 @@
+models/*
+!models/download-models.sh
+!models/model-compose.yml
+builds
+sources
+.venv
+.locks
+.idea
+__marimo__
